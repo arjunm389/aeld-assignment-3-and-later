@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 # Line 1 says "run this file with bash"
 
 # 1. Check the arguments
