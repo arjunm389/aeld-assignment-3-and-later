@@ -16,7 +16,9 @@ jobs:
           - name: Run unit test
             run: ./unit-test.sh
     full-test:
-        container: cuaesd/aesd-autotest:24-assignment5
+        container:
+          image: cuaesd/aesd-autotest:24-assignment5
+          options: --init
         runs-on: ubuntu-latest
         steps:
           - uses: actions/checkout@v2
