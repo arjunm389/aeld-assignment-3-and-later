@@ -1,12 +1,10 @@
 # Kernel oops from /dev/faulty
 
-I ran this command as root in the QEMU image (kernel 6.1.44, aarch64):
+I ran the following command in the QEMU image (kernel version 6.1.44):
 
     echo "hello_world" > /dev/faulty
 
-The kernel printed the oops below and killed the shell that did the write.
-
-## Oops output
+The kernel printed the oops below and terminated the shell which did the faulty write operation.
 
     Unable to handle kernel NULL pointer dereference at virtual address 0000000000000000
     Mem abort info:
@@ -51,22 +49,15 @@ The kernel printed the oops below and killed the shell that did the write.
     Code: d2800001 d2800000 d503233f d50323bf (b900003f) 
     ---[ end trace 0000000000000000 ]---
 
-## What the output says
+## Output interpretation
 
-- **Unable to handle kernel NULL pointer dereference at virtual address 0**: kernel code used address 0, which is not mapped to any memory.
-- **EC = 0x25: DABT (current EL)**: the fault was a data access made by the kernel itself, not by a user program.
-- **WnR = 1**: the access was a write, not a read.
-- **Comm: sh, PID 169**: the process that called into the driver was the shell running `echo`.
-- **Tainted: G O**: out-of-tree modules (hello, faulty, scull) are loaded.
-- **pc : faulty_write+0x10/0x20 [faulty]**: the crash was 0x10 bytes into the function `faulty_write`, which is 0x20 bytes long and belongs to the `faulty` module.
-- **x1 : 0**: the register holding the target address was 0.
-- **x2 : 0xc**: the third argument (`count`) was 12, the length of "hello_world" plus the newline.
-- **Call trace**: read from bottom to top, the `write` system call went through `ksys_write` into `faulty_write`.
-- **Code: ... (b900003f)**: the instruction in brackets is the one that failed.
+The kernel could not handle a NULL pointer dereference at virtual address 0, because kernel code used address 0, which is not mapped to any memory.
+
+System call: the `write` call went from `ksys_write` into `faulty_write`.
 
 ## Finding the faulty line
 
-I disassembled the module with the Buildroot objdump:
+I identified the faulty line with the Buildroot objdump:
 
     aarch64-buildroot-linux-gnu-objdump -d faulty.ko
 
@@ -80,10 +71,8 @@ I disassembled the module with the Buildroot objdump:
       18:	d503201f 	nop
       1c:	d503201f 	nop
 
-The oops gives offset 0x10. At that offset the instruction is `b900003f`, or `str wzr, [x1]`, which matches the value in brackets on the `Code:` line. It stores zero at the address in `x1`, and the first instruction of the function set `x1` to 0.
-
-In `misc-modules/faulty.c` this is line 53, in `faulty_write`:
+The oops gives offset 0x10, where the instruction is `b900003f`, or `str wzr, [x1]`. It stores zero at the address in `x1`, and the first instruction of the function set `x1` to 0. This matches line 53 of `faulty.c`, in the function `faulty_write`:
 
     *(int *)0 = 0;
 
-So the driver writes to a NULL pointer. The same method works for a real bug: take the function and offset from the `pc` line, find that offset in the disassembly, and match the instruction to the C source.
+So the driver writes to a NULL pointer.
