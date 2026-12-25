@@ -2,29 +2,40 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/queue.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #define PORT 9000
 #define DATA_FILE "/var/tmp/aesdsocketdata"
 #define CHUNK 1024
+#define TIMESTAMP_SECONDS 10
 
 
 static volatile sig_atomic_t stop = 0;
+static volatile sig_atomic_t server_fd = -1;
+static pthread_mutex_t file_lock = PTHREAD_MUTEX_INITIALIZER;
+static sem_t timer_quit;
 
 static void on_signal(int sig)
 {
     (void)sig;
+    int saved_errno = errno;
     stop = 1;
+    shutdown(server_fd, SHUT_RDWR);
+    errno = saved_errno;
 }
-
 static int setup_signals(void)
 {
     struct sigaction sa;
@@ -149,16 +160,117 @@ static void handle_client(int client)
         char *newline;
         while ((newline = memchr(packet, '\n', used)) != NULL) {
             size_t len = newline - packet + 1;
-            if (append_to_file(packet, len) == 0) 
-            {
-                send_file(client);
+            pthread_mutex_lock(&file_lock);
+            bool ok = append_to_file(packet, len) == 0 && send_file(client) == 0;
+            pthread_mutex_unlock(&file_lock);
+
+            if (!ok) {
+                free(packet);
+                return;
             }
+
             memmove(packet, packet + len, used - len);
             used -= len;
         }
     }
 
     free(packet);
+}
+
+struct client_thread {
+    pthread_t thread;
+    int fd;
+    char ip[INET_ADDRSTRLEN];
+    atomic_bool done;
+    SLIST_ENTRY(client_thread) next;
+};
+
+static SLIST_HEAD(client_list, client_thread) clients =
+    SLIST_HEAD_INITIALIZER(clients);
+
+static void *client_main(void *arg)
+{
+    struct client_thread *me = arg;
+
+    handle_client(me->fd);
+
+    shutdown(me->fd, SHUT_RDWR);
+    syslog(LOG_INFO, "Closed connection from %s", me->ip);
+    me->done = true;
+    return NULL;
+}
+
+static void start_client(int fd, const char *ip)
+{
+    struct client_thread *node = calloc(1, sizeof(*node));
+    if (node == NULL) {
+        syslog(LOG_ERR, "calloc failed, connection dropped");
+        close(fd);
+        return;
+    }
+    node->fd = fd;
+    strcpy(node->ip, ip);
+
+    int rc = pthread_create(&node->thread, NULL, client_main, node);
+    if (rc != 0) {
+        syslog(LOG_ERR, "pthread_create failed: %s", strerror(rc));
+        close(fd);
+        free(node);
+        return;
+    }
+    SLIST_INSERT_HEAD(&clients, node, next);
+}
+
+static void join_clients(bool all)
+{
+    struct client_thread *node = SLIST_FIRST(&clients);
+
+    while (node != NULL) {
+        struct client_thread *next = SLIST_NEXT(node, next);
+        if (all || node->done) {
+            shutdown(node->fd, SHUT_RDWR);
+            pthread_join(node->thread, NULL);
+            close(node->fd);
+            SLIST_REMOVE(&clients, node, client_thread, next);
+            free(node);
+        }
+        node = next;
+    }
+}
+static void write_timestamp(void)
+{
+    char line[64];
+    struct tm tm;
+    time_t now = time(NULL);
+
+    localtime_r(&now, &tm);
+    size_t len = strftime(line, sizeof(line),
+                          "timestamp:%a, %d %b %Y %T %z\n", &tm);
+
+    pthread_mutex_lock(&file_lock);
+    append_to_file(line, len);
+    pthread_mutex_unlock(&file_lock);
+}
+
+static void *timer_main(void *arg)
+{
+    (void)arg;
+    struct timespec deadline;
+    int rc;
+
+    do {
+        clock_gettime(CLOCK_REALTIME, &deadline);
+        deadline.tv_sec += TIMESTAMP_SECONDS;
+
+        while ((rc = sem_timedwait(&timer_quit, &deadline)) == -1 &&
+               errno == EINTR) {
+        }
+        if (rc == -1) {
+            write_timestamp();
+        }
+    } while (rc == -1);
+
+    return NULL;
 }
 
 static int become_daemon(void)
@@ -205,14 +317,23 @@ int main(int argc, char *argv[])
     if (server == -1) {
         return -1;
     }
+    server_fd = server;
 
     if (listen(server, 10) == -1) {
         syslog(LOG_ERR, "listen failed: %s", strerror(errno));
         close(server);
         return -1;
     }
-    
+
     if (daemon_mode && become_daemon() == -1) {
+        close(server);
+        return -1;
+    }
+    pthread_t timer;
+    sem_init(&timer_quit, 0, 0);
+    int rc = pthread_create(&timer, NULL, timer_main, NULL);
+    if (rc != 0) {
+        syslog(LOG_ERR, "pthread_create failed: %s", strerror(rc));
         close(server);
         return -1;
     }
@@ -221,7 +342,7 @@ int main(int argc, char *argv[])
         struct sockaddr_in peer;
         socklen_t len = sizeof(peer);
         int client = accept(server, (struct sockaddr *)&peer, &len);
-        if (client == -1 && errno == EINTR) {
+        if (client == -1 && (stop || errno == EINTR)) {
             continue;
         }
         if (client == -1) {
@@ -233,16 +354,18 @@ int main(int argc, char *argv[])
         inet_ntop(AF_INET, &peer.sin_addr, ip, sizeof(ip));
         syslog(LOG_INFO, "Accepted connection from %s", ip);
 
-        handle_client(client);
-
-        close(client);
-        syslog(LOG_INFO, "Closed connection from %s", ip);
+        start_client(client, ip);
+        join_clients(false);
     }
 
     if (stop) {
         syslog(LOG_INFO, "Caught signal, exiting");
     }
 
+    join_clients(true);
+    sem_post(&timer_quit);
+    pthread_join(timer, NULL);
+    sem_destroy(&timer_quit);    
     close(server);
     unlink(DATA_FILE);
     closelog();
