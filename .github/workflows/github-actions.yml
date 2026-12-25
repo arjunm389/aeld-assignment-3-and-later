@@ -17,7 +17,7 @@ jobs:
             run: ./unit-test.sh
     full-test:
         container:
-          image: cuaesd/aesd-autotest:24-assignment5
+          image: cuaesd/aesd-autotest:24-assignment6
           options: --init
         runs-on: ubuntu-latest
         steps:
